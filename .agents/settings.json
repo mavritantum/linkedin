@@ -1,0 +1,15 @@
+{
+  "enabledPlugins": {
+    "exa-deep-research@anthropic-plugin-directory": true
+  },
+  "enabledMcpjsonServers": ["linkedin"],
+  "permissions": {
+    "ask": [
+      "mcp__linkedin__send_message",
+      "mcp__linkedin__reply_to_conversation",
+      "mcp__linkedin__connect_with_person",
+      "mcp__linkedin__archive_conversation",
+      "mcp__linkedin__dismiss_job"
+    ]
+  }
+}

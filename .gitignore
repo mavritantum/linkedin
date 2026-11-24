@@ -1,0 +1,26 @@
+.venv/
+__pycache__/
+*.egg-info/
+.idea/
+
+# Personal LinkedIn data, exports, drafts, and reviews.
+/data/*
+!/data/.gitkeep
+
+# Personal research and strategy (contain private context); vendored third-party notes stay tracked.
+/reports/
+/research_notes/*
+!/research_notes/vendored/
+/context.md
+/profile.md
+/profile.json
+/cv.*
+/linkedin-export.json
+
+# Local credentials and client settings.
+.env
+.env.*
+.mcp.local.json
+.agents/settings.local.json
+.claude/settings.local.json
+.linkedin-mcp/

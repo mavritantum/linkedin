@@ -1,0 +1,12 @@
+{
+  "example_only": true,
+  "headline": "Backend Engineer | Python, PostgreSQL",
+  "about": "Разрабатываю backend-сервисы на Python. Пример профиля — замените своими данными.",
+  "location": "Укажите реальный город и страну",
+  "target_roles": ["Backend Engineer"],
+  "target_markets": ["Укажите целевой рынок"],
+  "target_keywords": ["Python", "PostgreSQL", "distributed systems"],
+  "skills": ["Python", "PostgreSQL"],
+  "experience": [{"title": "Backend Engineer", "bullets": ["Пример: сопровождал сервис обработки заказов."]}],
+  "facts": [{"id": "example-1", "text": "Пример: добавил диагностику повторной обработки сообщений.", "source": "Замените источником и проверьте факт", "verified": false, "publishable": false}]
+}
