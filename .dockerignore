@@ -1,0 +1,13 @@
+.git
+.env
+.env.*
+!.env.example
+.idea
+.claude
+data
+research_notes
+/.bot-state
+**/.venv
+**/__pycache__
+**/*.egg-info
+.agents/settings.local.json

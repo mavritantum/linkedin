@@ -3,6 +3,9 @@ __pycache__/
 *.egg-info/
 .idea/
 
+# Telegram bot state (SQLite: owner, agent session, monitor schedule).
+/.bot-state/
+
 # Personal LinkedIn data, exports, drafts, and reviews.
 /data/*
 !/data/.gitkeep
@@ -20,6 +23,7 @@ __pycache__/
 # Local credentials and client settings.
 .env
 .env.*
+!.env.example
 .mcp.local.json
 .agents/settings.local.json
 .claude/settings.local.json
