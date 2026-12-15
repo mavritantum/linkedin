@@ -1,10 +1,8 @@
 # /// script
 # requires-python = ">=3.11"
-# dependencies = ["httpx>=0.27", "mcp>=1.10"]
+# dependencies = ["httpx>=0.27"]
 # ///
 """Collects vacancies deterministically for step 2 (market research): as many as the sources give.
-
-Three modes (MODES): open sources only, open sources + LinkedIn, LinkedIn only.
 
 Open sources need no account and no key, and each is asked a handful of times per run:
 - Himalayas search API (remote jobs, ~20 per page)
@@ -13,40 +11,38 @@ Open sources need no account and no key, and each is asked a handful of times pe
 - Arbeitnow (mostly Germany and the EU)
 - Greenhouse / Lever / Ashby boards of specific companies listed in data/vacancies/companies.json (optional)
 
-LinkedIn goes through the user's own session in a LinkedIn MCP server reachable over HTTP
-(tools/linkedin-mcp.sh). Its public pages sit behind a bot check, so there is no account-free way in.
-It must stay low-volume, so a run makes at most LI_SEARCHES searches, each reading up to 10 result pages
-in one call (~25 jobs a page), plus LI_DETAILS full postings, with pauses.
+LinkedIn pages need the user's session, so this script never fetches them. The agent reads LinkedIn in the
+user's own Chrome (Claude in Chrome). The script decides which searches to open (--linkedin-urls, at most
+LI_SEARCHES) and merges the jobs the agent read (--linkedin FILE, one JSON object a line) with the rest.
 
 Filters come from data/context.md: target roles (title match), markets (location match), freshness.
 Output: data/vacancies/collected-<date>.jsonl and data/vacancies/requirements.md (term counts).
 
-CLI (from the repo root): uv run tools/jobs/jobs.py [workspace] [open|both|linkedin] [mcp-url]
+CLI (from the repo root):
+  uv run tools/jobs/jobs.py [workspace] [--linkedin FILE]     collect and write the files
+  uv run tools/jobs/jobs.py [workspace] --linkedin-urls [--days N]   print LinkedIn search URLs, no network
 """
 from __future__ import annotations
 
+import argparse
 import asyncio
 import html
 import json
 import logging
-import random
 import re
 import sys
 from dataclasses import asdict, dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlencode
 
 import httpx
 
 log = logging.getLogger("jobs")
 
 MAX_AGE_DAYS = 30
-MODES = {"open": "Открытые источники", "both": "Открытые + LinkedIn", "linkedin": "Только LinkedIn"}
-LI_SEARCHES = 3  # search_jobs calls per run, each up to LI_PAGES pages
-LI_PAGES = 10
-LI_DETAILS = 20  # get_job_details calls per run: full texts for the requirement counts
-LI_PAUSE = (4.0, 9.0)  # seconds between LinkedIn calls, random within the range
+LI_SEARCHES = 3  # LinkedIn search pages the agent opens per run; each pair of role and market is one search
 TEXT_LIMIT = 6000  # characters of description kept per job
 UA = "Mozilla/5.0 (compatible; linkedin-workspace-jobs/0.1)"
 
@@ -325,89 +321,47 @@ async def ats_boards(client: httpx.AsyncClient, companies: dict[str, list[str]])
 
 
 # -------------------------------------------------------------------- LinkedIn
+# The agent reads LinkedIn in the user's Chrome. This code only plans the searches and loads what was read.
 
 MARKET_EN = {
-    "Европа (ЕС)": "Europe", "Великобритания": "United Kingdom", "США и Канада": "United States", "Азия": "Asia",
-    "ОАЭ и Ближний Восток": "United Arab Emirates", "Латинская Америка": "Latin America", ANYWHERE: "Remote",
+    "Европа (ЕС)": "European Union", "Великобритания": "United Kingdom", "США и Канада": "United States",
+    "Азия": "Asia", "ОАЭ и Ближний Восток": "United Arab Emirates", "Латинская Америка": "Latin America",
 }
+LINKEDIN_SEARCH = "https://www.linkedin.com/jobs/search/"
 
 
-class LinkedInUnavailable(RuntimeError):
-    """The MCP answered with an error: no session, a login window waiting, a captcha."""
-
-
-def linkedin_searches(profile: Profile) -> list[str]:
-    """Keyword strings for search_jobs: role + market, since LinkedIn's new search ignores the location filter."""
-    places = [MARKET_EN.get(m) or RU_COUNTRIES.get(m.lower().strip(), m) for m in profile.markets] or ["Remote"]
-    out = [f"{role} {place}" for place in places for role in profile.roles]
+def linkedin_search_urls(profile: Profile, days: int = MAX_AGE_DAYS) -> list[str]:
+    """Search pages for the agent to open in Chrome: one per role and market, newest first, at most LI_SEARCHES."""
+    out = []
+    for market in profile.markets or [ANYWHERE]:
+        for role in profile.roles:
+            params = {"keywords": role, "f_TPR": f"r{days * 86400}", "sortBy": "DD"}
+            if market == ANYWHERE:
+                params.update(location="Worldwide", f_WT="2")  # f_WT=2: remote only
+            else:
+                params["location"] = MARKET_EN.get(market) or RU_COUNTRIES.get(market.lower().strip(), market)
+            out.append(f"{LINKEDIN_SEARCH}?{urlencode(params)}")
     return list(dict.fromkeys(out))[:LI_SEARCHES]
 
 
-def _tool_payload(result: Any) -> dict:
-    if getattr(result, "is_error", False):
-        texts = [getattr(c, "text", "") for c in getattr(result, "content", None) or []]
-        raise LinkedInUnavailable(" ".join(texts)[:300] or "LinkedIn MCP error")
-    data = getattr(result, "structured_content", None)
-    if isinstance(data, dict):
-        return data.get("result", data) if set(data) == {"result"} else data
-    for c in getattr(result, "content", None) or []:
-        try:
-            return json.loads(getattr(c, "text", ""))
-        except ValueError:
-            continue
-    return {}
-
-
-def parse_search(payload: dict) -> list[Job]:
-    """search_jobs → jobs with title (from the result links) and, best effort, company and location."""
-    raw = "\n".join((payload.get("sections") or {}).values())
-    lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
-    titles: dict[str, str] = {}
-    for ref in (payload.get("references") or {}).get("search_results") or []:
-        m = re.search(r"/jobs/view/(\d+)", str(ref.get("url", "")))
-        if ref.get("kind") == "job" and m and ref.get("text"):
-            titles.setdefault(m.group(1), ref["text"].strip())
+def load_linkedin(path: Path) -> list[Job]:
+    """Jobs the agent read in Chrome: JSON lines with url, title, company, location, date, salary, text."""
     out = []
-    for job_id in payload.get("job_ids") or []:
-        title = titles.get(job_id, "")
-        company = location = ""
-        if title in lines:  # a result card reads: title, company, location
-            i = lines.index(title)
-            company = lines[i + 1] if i + 1 < len(lines) else ""
-            location = lines[i + 2] if i + 2 < len(lines) else ""
-        out.append(Job("linkedin", f"https://www.linkedin.com/jobs/view/{job_id}/", title, company, location))
+    for n, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+        if not line.strip():
+            continue
+        try:
+            raw = json.loads(line)
+        except ValueError:
+            log.warning("%s:%d: not JSON, skipped", path, n)
+            continue
+        if not isinstance(raw, dict) or not raw.get("url") or not raw.get("title"):
+            log.warning("%s:%d: no url or title, skipped", path, n)
+            continue
+        out.append(Job("linkedin", str(raw["url"]), str(raw["title"]).strip(), str(raw.get("company") or "").strip(),
+                       str(raw.get("location") or "").strip(), str(raw.get("date") or "")[:10],
+                       str(raw.get("salary") or "").strip(), _text(raw.get("text"))))
     return out
-
-
-async def linkedin_jobs(url: str, profile: Profile, roles: list[set[str]], pause=asyncio.sleep) -> list[Job]:
-    from mcp import ClientSession
-    from mcp.client.streamable_http import streamable_http_client
-
-    async def wait() -> None:
-        await pause(random.uniform(*LI_PAUSE))
-
-    found: list[Job] = []
-    async with streamable_http_client(url) as streams:
-        async with ClientSession(streams[0], streams[1]) as session:
-            await session.initialize()
-            for i, keywords in enumerate(linkedin_searches(profile)):
-                if i:
-                    await wait()
-                args = {"keywords": keywords, "max_pages": LI_PAGES, "date_posted": "past_month"}
-                found += parse_search(_tool_payload(await session.call_tool("search_jobs", args,
-                                                                            read_timeout_seconds=330)))
-            seen: set[str] = set()
-            jobs = [j for j in found if title_matches(j.title, roles) and not (j.url in seen or seen.add(j.url))]
-            for job in jobs[:LI_DETAILS]:
-                await wait()
-                job_id = job.url.rstrip("/").rsplit("/", 1)[-1]
-                try:
-                    payload = _tool_payload(await session.call_tool("get_job_details", {"job_id": job_id},
-                                                                    read_timeout_seconds=120))
-                except LinkedInUnavailable:
-                    break  # keep what we have; the search part already succeeded
-                job.text = _text((payload.get("sections") or {}).get("job_posting"))
-    return jobs
 
 
 # -------------------------------------------------------------------- collect
@@ -423,7 +377,7 @@ class Result:
 
 async def collect(profile: Profile, companies: dict[str, list[str]] | None = None,
                   client: httpx.AsyncClient | None = None, today: date | None = None,
-                  mode: str = "open", linkedin_url: str | None = None) -> Result:
+                  linkedin: list[Job] | None = None) -> Result:
     today = today or date.today()
     roles = [role_terms(r) for r in profile.roles]
     queries = sorted({" ".join(sorted(t - {"<eng>"})) + " engineer" if "<eng>" in t else " ".join(sorted(t))
@@ -431,31 +385,30 @@ async def collect(profile: Profile, companies: dict[str, list[str]] | None = Non
     tags = sorted({sorted(t - {"<eng>"})[0] for t in roles if t - {"<eng>"}})
     own = client is None
     client = client or httpx.AsyncClient(timeout=30, headers={"User-Agent": UA}, follow_redirects=True)
-    tasks: dict[str, Any] = {}
-    if mode in ("open", "both"):
-        tasks.update({"remoteok": remoteok(client), "arbeitnow": arbeitnow(client),
-                      "hn": hn_who_is_hiring(client), "remotive": remotive(client)})
-        for q in queries:
-            tasks[f"himalayas:{q}"] = himalayas(client, q)
-        for t in tags:
-            tasks[f"jobicy:{t}"] = jobicy(client, t)
-        if companies:
-            tasks["ats"] = ats_boards(client, companies)
-    if mode in ("both", "linkedin"):
-        tasks["linkedin"] = (linkedin_jobs(linkedin_url, profile, roles) if linkedin_url
-                             else _fail(LinkedInUnavailable("LinkedIn не подключён")))
+    tasks: dict[str, Any] = {"remoteok": remoteok(client), "arbeitnow": arbeitnow(client),
+                             "hn": hn_who_is_hiring(client), "remotive": remotive(client)}
+    for q in queries:
+        tasks[f"himalayas:{q}"] = himalayas(client, q)
+    for t in tags:
+        tasks[f"jobicy:{t}"] = jobicy(client, t)
+    if companies:
+        tasks["ats"] = ats_boards(client, companies)
     try:
-        results = await asyncio.gather(*tasks.values(), return_exceptions=True)
+        results: list[Any] = list(await asyncio.gather(*tasks.values(), return_exceptions=True))
     finally:
         if own:
             await client.aclose()
+    names = list(tasks)
+    if linkedin:  # read in Chrome by the agent; filtered below like any other source
+        names.append("linkedin")
+        results.append(linkedin)
     terms = market_terms(profile.markets)
     oldest = (today - timedelta(days=MAX_AGE_DAYS)).isoformat()
     seen: set[tuple[str, str]] = set()
     jobs: list[Job] = []
     by_source: dict[str, int] = {}
     errors: dict[str, str] = {}
-    for name, res in zip(tasks, results):
+    for name, res in zip(names, results):
         if isinstance(res, BaseException):
             errors[name] = f"{type(res).__name__}: {res}"[:200]
             log.warning("jobs source %s failed: %s", name, errors[name])
@@ -507,18 +460,14 @@ def count_terms(jobs: list[Job], terms: list[str]) -> list[tuple[str, int]]:
     return sorted(((t, n) for t, n in counts.items() if n), key=lambda x: -x[1])
 
 
-async def _fail(exc: Exception) -> list[Job]:
-    raise exc
-
-
-def requirements_md(res: Result, profile: Profile, today: date, mode: str = "open") -> str:
+def requirements_md(res: Result, profile: Profile, today: date) -> str:
     with_text = [j for j in res.jobs if j.text]
-    n = len(with_text)  # counts only over jobs whose text was read (LinkedIn gives text for LI_DETAILS of them)
+    n = len(with_text)  # counts only over jobs whose text was read (not every LinkedIn job has one)
     lines = [
         f"# Требования из выборки вакансий ({today.isoformat()})",
         "",
-        f"Собрано ботом ({MODES[mode]}): {len(res.jobs)} вакансий за последние {MAX_AGE_DAYS} дней, "
-        f"с текстом — {n}; частоты ниже — по ним. Это выборка, а не статистика рынка.",
+        f"Собрано: {len(res.jobs)} вакансий за последние {MAX_AGE_DAYS} дней, с текстом — {n}; "
+        "частоты ниже — по ним. Это выборка, а не статистика рынка.",
         f"Фильтры: роли — {', '.join(profile.roles)}; рынки — {', '.join(profile.markets) or 'любые'}.",
         "Источники: " + ", ".join(f"{s} — {c}" for s, c in sorted(res.by_source.items(), key=lambda x: -x[1])) + ".",
     ]
@@ -534,13 +483,13 @@ def requirements_md(res: Result, profile: Profile, today: date, mode: str = "ope
     return "\n".join(lines) + "\n"
 
 
-def save(ws: Path, res: Result, profile: Profile, today: date | None = None, mode: str = "open") -> Result:
+def save(ws: Path, res: Result, profile: Profile, today: date | None = None) -> Result:
     today = today or date.today()
     out = ws / "data" / "vacancies"
     out.mkdir(parents=True, exist_ok=True)
     res.path = out / f"collected-{today.isoformat()}.jsonl"
     res.path.write_text("".join(json.dumps(asdict(j), ensure_ascii=False) + "\n" for j in res.jobs))
-    (out / "requirements.md").write_text(requirements_md(res, profile, today, mode))
+    (out / "requirements.md").write_text(requirements_md(res, profile, today))
     return res
 
 
@@ -552,21 +501,35 @@ def load_companies(ws: Path) -> dict[str, list[str]] | None:
         return None
 
 
-async def run(ws: Path, mode: str = "open", linkedin_url: str | None = None) -> Result | None:
+async def run(ws: Path, linkedin_file: Path | None = None) -> Result | None:
     profile = load_profile(ws)
     if profile is None:
         return None
-    res = await collect(profile, load_companies(ws), mode=mode, linkedin_url=linkedin_url)
-    return save(ws, res, profile, mode=mode)
+    linkedin = load_linkedin(linkedin_file) if linkedin_file else None
+    res = await collect(profile, load_companies(ws), linkedin=linkedin)
+    return save(ws, res, profile)
 
 
 def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
-    if len(sys.argv) > 2 and sys.argv[2] not in MODES:
-        raise SystemExit(f"Unknown mode {sys.argv[2]!r}; use one of: {', '.join(MODES)}")
-    ws = Path(sys.argv[1] if len(sys.argv) > 1 else ".").resolve()
-    mode = sys.argv[2] if len(sys.argv) > 2 else "open"
-    res = asyncio.run(run(ws, mode, sys.argv[3] if len(sys.argv) > 3 else None))
+    parser = argparse.ArgumentParser(description="Collect vacancies for market research (step 2).")
+    parser.add_argument("workspace", nargs="?", default=".", help="repo root with data/context.md")
+    parser.add_argument("--linkedin", type=Path, metavar="FILE",
+                        help="JSON lines with LinkedIn jobs the agent read in Chrome, merged with the open sources")
+    parser.add_argument("--linkedin-urls", action="store_true",
+                        help="print the LinkedIn search URLs to open in Chrome and exit (no network)")
+    parser.add_argument("--days", type=int, default=MAX_AGE_DAYS, help="freshness of the LinkedIn searches, in days")
+    args = parser.parse_args()
+    ws = Path(args.workspace).resolve()
+    if args.linkedin_urls:
+        profile = load_profile(ws)
+        if profile is None:
+            raise SystemExit("No target roles in data/context.json or data/context.md")
+        print("\n".join(linkedin_search_urls(profile, args.days)))
+        return
+    if args.linkedin and not args.linkedin.is_file():
+        raise SystemExit(f"No such file: {args.linkedin}")
+    res = asyncio.run(run(ws, args.linkedin))
     if res is None:
         raise SystemExit("No target roles in data/context.json or data/context.md")
     print(f"{len(res.jobs)} jobs -> {res.path}; by source: {res.by_source}; errors: {list(res.errors)}")

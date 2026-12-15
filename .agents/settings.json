@@ -2,16 +2,6 @@
   "enabledPlugins": {
     "exa-deep-research@anthropic-plugin-directory": true
   },
-  "enabledMcpjsonServers": ["linkedin"],
-  "permissions": {
-    "ask": [
-      "mcp__linkedin__send_message",
-      "mcp__linkedin__reply_to_conversation",
-      "mcp__linkedin__connect_with_person",
-      "mcp__linkedin__archive_conversation",
-      "mcp__linkedin__dismiss_job"
-    ]
-  },
   "hooks": {
     "SessionStart": [
       {
@@ -36,7 +26,7 @@
     ],
     "PreToolUse": [
       {
-        "matcher": "Write|Edit|MultiEdit|NotebookEdit|Skill|Read|Agent|Task|mcp__linkedin__send_message|mcp__linkedin__reply_to_conversation|mcp__linkedin__connect_with_person|mcp__claude-in-chrome__.*",
+        "matcher": "Write|Edit|MultiEdit|NotebookEdit|Skill|Read|Agent|Task|mcp__linkedin__.*|mcp__claude-in-chrome__.*",
         "hooks": [
           { "type": "command", "command": "python3 \"$CLAUDE_PROJECT_DIR/tools/flow/flow.py\" hook", "timeout": 10 }
         ]

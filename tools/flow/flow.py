@@ -282,6 +282,7 @@ FILE_RULES: tuple[Rule, ...] = (
     Rule("data/reports/market-*.md", (("market-research",),)),
     Rule("data/vacancies/requirements.md", (("vacancy-research",),)),
     Rule("data/vacancies/companies.json", (("vacancy-research",),)),
+    Rule("data/vacancies/linkedin-*.jsonl", (("vacancy-research",),)),
     Rule("data/vacancies/inbox.md", (("job-monitor", "job-apply"),)),
     Rule("data/monitor/*", (("job-monitor",),)),
     Rule("data/profile.json", (("linkedin-audit",),)),
@@ -300,12 +301,18 @@ FILE_RULES: tuple[Rule, ...] = (
 # Files under data/ that may be written before the context exists and that no skill owns.
 OPEN_FILES = ("data/profile.md", "data/cv.*", "data/linkedin-export.json", "data/inbox/*", "data/.flow/*",
               "data/.gitkeep")
+# LinkedIn is read and changed only in the user's Chrome, under a skill that says how. A click that sends a
+# message or a form looks like any other click to this hook, so those rules stay in the skills.
+CHROME_SKILLS = ("job-apply", "job-monitor", "vacancy-research", "linkedin-audit", "recruiter-messages", "job-fit",
+                 "jd-match", "onboarding")
 TOOL_RULES: tuple[tuple[str, Groups], ...] = (
-    ("mcp__linkedin__send_message", (("recruiter-messages",),)),
-    ("mcp__linkedin__reply_to_conversation", (("recruiter-messages",),)),
-    ("mcp__linkedin__connect_with_person", (("recruiter-messages",),)),
-    ("mcp__claude-in-chrome__*", (("job-apply", "job-monitor"),)),
+    ("mcp__claude-in-chrome__*", (CHROME_SKILLS,)),
 )
+# Tools this project never uses, whatever skill is loaded.
+BLOCKED_TOOLS: dict[str, str] = {
+    "mcp__linkedin__*": ("LinkedIn MCP в этом проекте не используется. LinkedIn читай и меняй только в Chrome "
+                         "(Claude in Chrome) по скиллу из таблицы в AGENTS.md."),
+}
 AGENT_RULES: dict[str, Groups] = {
     "profile-reviewer": (("linkedin-audit",),),
     "cv-reviewer": (("resume-review",),),
@@ -460,6 +467,9 @@ def on_pre_tool(root: Path, inp: dict) -> str | None:
         if rel is None or not rel.startswith("data/"):
             return None
         return check_write(root, rel, loaded_skills(root, inp), in_subagent)
+    blocked = next((reason for pattern, reason in BLOCKED_TOOLS.items() if fnmatch.fnmatch(tool, pattern)), None)
+    if blocked:
+        return blocked
     if in_subagent:
         return None
     if tool in ("Agent", "Task"):

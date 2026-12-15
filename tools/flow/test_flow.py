@@ -220,15 +220,25 @@ class GuardTest(Workspace):
         self.assertIsNone(self.deny_reason("Write", file_path=job, content="x"))
 
     def test_guarded_tools_and_subagents(self):
-        self.assertIn("recruiter-messages", self.deny_reason("mcp__linkedin__send_message", text="hi"))
         self.assertIn("job-apply или job-monitor", self.deny_reason("mcp__claude-in-chrome__navigate", url="u"))
-        self.assertIsNone(self.deny_reason("mcp__linkedin__search_jobs", keywords="go"))
         self.assertIn("linkedin-audit", self.deny_reason("Agent", subagent_type="profile-reviewer", prompt="p"))
         self.assertIsNone(self.deny_reason("Agent", subagent_type="experience-researcher", prompt="p"))
-        self.load("job-monitor", "recruiter-messages", "linkedin-audit")
+        self.load("recruiter-messages", "linkedin-audit")
         self.assertIsNone(self.deny_reason("mcp__claude-in-chrome__navigate", url="u"))
-        self.assertIsNone(self.deny_reason("mcp__linkedin__send_message", text="hi"))
         self.assertIsNone(self.deny_reason("Agent", subagent_type="profile-reviewer", prompt="p"))
+
+    def test_every_skill_that_reads_linkedin_may_use_chrome(self):
+        for skill in ("onboarding", "job-fit", "jd-match", "linkedin-audit", "recruiter-messages"):
+            self.assertIn(skill, flow.CHROME_SKILLS)
+        self.load("onboarding")
+        self.assertIsNone(self.deny_reason("mcp__claude-in-chrome__get_page_text", tabId=1))
+
+    def test_linkedin_mcp_is_blocked_always(self):
+        self.load(*flow.CHROME_SKILLS)
+        for tool in ("mcp__linkedin__search_jobs", "mcp__linkedin__send_message", "mcp__linkedin__submit_easy_apply"):
+            self.assertIn("Chrome", self.deny_reason(tool))
+        out = self.hook("PreToolUse", tool_name="mcp__linkedin__get_my_profile", tool_input={}, agent_id="a1")
+        self.assertEqual(out["hookSpecificOutput"]["permissionDecision"], "deny")  # subagents too
 
 
 class HookTextTest(Workspace):

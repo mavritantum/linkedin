@@ -1,10 +1,11 @@
-"""Tests for tools/jobs/jobs.py. Run from the repo root: uv run --with httpx --with mcp python -m unittest discover -s tools/jobs -v"""
+"""Tests for tools/jobs/jobs.py. Run from the repo root: uv run --with httpx python -m unittest discover -s tools/jobs -v"""
 import asyncio
 import sys
 import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
+from urllib.parse import parse_qs, urlsplit
 
 import httpx
 
@@ -94,46 +95,60 @@ class JobsTest(unittest.TestCase):
             self.assertIsNone(jobs.market_terms(p.markets))
 
 class LinkedInJobsTest(unittest.TestCase):
-    PAYLOAD = {
-        "job_ids": ["111", "222", "333"],
-        "references": {"search_results": [
-            {"kind": "job", "url": "/jobs/view/111/", "text": "Senior Backend Engineer"},
-            {"kind": "job", "url": "/jobs/view/222/", "text": "Product Designer"},
-            {"kind": "company", "url": "/company/acme/", "text": "Acme"},
-        ]},
-        "sections": {"search_results": "Senior Backend Engineer\nAcme\nSingapore (Hybrid)\nProduct Designer\nB\nTokyo"},
-    }
+    @staticmethod
+    def query(url):
+        return {k: v[0] for k, v in parse_qs(urlsplit(url).query).items()}
 
-    def test_parse_search(self):
-        found = jobs.parse_search(self.PAYLOAD)
-        self.assertEqual([j.url for j in found], ["https://www.linkedin.com/jobs/view/111/",
-                                                 "https://www.linkedin.com/jobs/view/222/",
-                                                 "https://www.linkedin.com/jobs/view/333/"])
-        self.assertEqual((found[0].company, found[0].location), ("Acme", "Singapore (Hybrid)"))
-        self.assertEqual(found[2].title, "")  # an id without a labelled link: dropped later by the title filter
-
-    def test_payload_errors_raise(self):
-        err = type("R", (), {"is_error": True, "content": [type("C", (), {"text": "A LinkedIn login window is open"})()]})()
-        with self.assertRaises(jobs.LinkedInUnavailable):
-            jobs._tool_payload(err)
-        ok = type("R", (), {"is_error": False, "structured_content": self.PAYLOAD, "content": []})()
-        self.assertEqual(jobs._tool_payload(ok)["job_ids"], ["111", "222", "333"])
-
-    def test_searches_put_market_into_keywords_and_are_capped(self):
+    def test_search_urls_pair_role_and_market_and_are_capped(self):
         p = jobs.Profile(["Senior Backend Engineer", "Platform Engineer"], ["Азия", "Сингапур"])
-        self.assertEqual(jobs.linkedin_searches(p), ["Senior Backend Engineer Asia", "Platform Engineer Asia",
-                                                     "Senior Backend Engineer singapore"])
+        urls = jobs.linkedin_search_urls(p, days=7)
+        self.assertEqual(len(urls), jobs.LI_SEARCHES)
+        self.assertTrue(urls[0].startswith("https://www.linkedin.com/jobs/search/?"))
+        self.assertEqual(self.query(urls[0]), {"keywords": "Senior Backend Engineer", "location": "Asia",
+                                               "f_TPR": "r604800", "sortBy": "DD"})
+        self.assertEqual(self.query(urls[2])["location"], "singapore")
 
-    def test_linkedin_mode_without_url_reports_error(self):
-        with self.assertLogs("jobs", "WARNING"):
-            res = asyncio.run(jobs.collect(jobs.Profile(["Backend Engineer"]), mode="linkedin", linkedin_url=None))
-        self.assertEqual(res.jobs, [])
-        self.assertIn("linkedin", res.errors)
+    def test_anywhere_searches_remote_worldwide(self):
+        q = self.query(jobs.linkedin_search_urls(jobs.Profile(["Backend Engineer"], [jobs.ANYWHERE]))[0])
+        self.assertEqual((q["location"], q["f_WT"], q["f_TPR"]), ("Worldwide", "2", "r2592000"))
+
+    def test_load_linkedin_keeps_good_lines(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "linkedin.jsonl"
+            path.write_text('{"url": "https://www.linkedin.com/jobs/view/1/", "title": " Backend Engineer ", '
+                            '"company": "A", "date": "2026-11-20T10:00:00", "text": "<p>Go and Kafka</p>"}\n'
+                            'not json\n{"title": "no url"}\n\n', encoding="utf-8")
+            with self.assertLogs("jobs", "WARNING") as logs:
+                found = jobs.load_linkedin(path)
+        self.assertEqual(len(logs.output), 2)
+        self.assertEqual([(j.source, j.title, j.company, j.date, j.text) for j in found],
+                         [("linkedin", "Backend Engineer", "A", "2026-11-20", "Go and Kafka")])
+
+    def test_linkedin_jobs_merge_without_the_market_filter(self):
+        li = [jobs.Job("linkedin", "https://www.linkedin.com/jobs/view/1/", "Backend Engineer", "A", "Berlin"),
+              jobs.Job("linkedin", "https://www.linkedin.com/jobs/view/2/", "Product Designer", "B")]
+
+        def handler(request):
+            return httpx.Response(404)
+
+        async def go():
+            async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+                return await jobs.collect(jobs.Profile(["Backend Engineer"], ["Азия"]), client=client,
+                                          today=jobs.date(2026, 11, 27), linkedin=li)
+
+        async def no_pause(_):
+            pass
+
+        with mock.patch.object(jobs.asyncio, "sleep", no_pause), mock.patch.object(jobs.log, "warning"):
+            res = asyncio.run(go())
+        # the search was already scoped by market; the wrong title is still dropped
+        self.assertEqual([j.url for j in res.jobs], ["https://www.linkedin.com/jobs/view/1/"])
+        self.assertEqual(res.by_source, {"linkedin": 1})
 
     def test_counts_only_over_jobs_with_text(self):
         res = jobs.Result([jobs.Job("linkedin", "u1", "Backend Engineer", "A"),
                            jobs.Job("hn", "u2", "Backend Engineer", "B", text="Kafka and Go")], {"hn": 1, "linkedin": 1}, {})
-        md = jobs.requirements_md(res, jobs.Profile(["Backend Engineer"]), jobs.date(2026, 11, 27), "both")
+        md = jobs.requirements_md(res, jobs.Profile(["Backend Engineer"]), jobs.date(2026, 11, 27))
         self.assertIn("2 вакансий", md)
         self.assertIn("Kafka: 1 из 1", md)
 
