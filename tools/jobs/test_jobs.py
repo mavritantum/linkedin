@@ -83,6 +83,16 @@ class JobsTest(unittest.TestCase):
             self.assertEqual(p.skills, ["Go", "Kafka"])
 
 
+    def test_anywhere_market_survives_comma_split(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            (ws / "data").mkdir()
+            (ws / "data" / "context.md").write_text(
+                "- Целевые роли: Go Backend Engineer\n- Целевые рынки: Любая страна, удалённо\n")
+            p = jobs.load_profile(ws)
+            self.assertEqual(p.markets, ["Любая страна, удалённо"])
+            self.assertIsNone(jobs.market_terms(p.markets))
+
 class LinkedInJobsTest(unittest.TestCase):
     PAYLOAD = {
         "job_ids": ["111", "222", "333"],

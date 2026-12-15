@@ -318,6 +318,22 @@ class ApplyTest(Workspace):
         self.assertIn("2026-12-07 · отклик · Acme Inc · Senior Backend Engineer", log[2])
         self.assertIn("отправлено", log[2])
 
+    def test_context_exclusions(self):
+        context = self.root / flow.CONTEXT
+        context.write_text(context.read_text(encoding="utf-8") +
+                           "\n- Стоп-лист компаний: Initech, Globex\n"
+                           "- Не откликаться на грейды: Senior, Sr, Lead, Старший\n", encoding="utf-8")
+        with self.assertRaisesRegex(apply.Refused, "стоп-листе"):
+            self.start(company="Initech Ltd", role="Backend Engineer (Go)")
+        with self.assertRaisesRegex(apply.Refused, "грейд «senior»"):
+            self.start(role="Senior Backend Engineer")
+        with self.assertRaisesRegex(apply.Refused, "грейд «sr»"):
+            self.start(role="Sr. Go Developer")
+        with self.assertRaisesRegex(apply.Refused, "грейд «старший»"):
+            self.start(role="Старший Go-разработчик")
+        gate = self.start(company="Acme Inc", role="Golang Developer")
+        self.assertEqual(gate["status"], "started")
+
     def test_prerequisites(self):
         self.write(apply.PROFILE, "# Ответы для форм отклика (подтверждено пользователем, YYYY-MM-DD)\n")
         with self.assertRaisesRegex(apply.Refused, "не подтверждён"):

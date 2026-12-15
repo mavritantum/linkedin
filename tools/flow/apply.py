@@ -87,6 +87,21 @@ def mode(root: Path, verdict: str) -> str:
     return "auto" if "авто" in answer and verdict == "GO" else "ask"
 
 
+def excluded(root: Path, company: str, role: str) -> None:
+    """Raises Refused for what the user excluded in context.md: a stop-listed company or a grade in the job title."""
+    text = (root / flow.CONTEXT).read_text(encoding="utf-8")
+    target = company_key(company)
+    for name in re.split(r"[,;]", flow.find_answer(text, "Стоп-лист компаний") or ""):
+        key = company_key(name)
+        if key and flow.is_answered(name) and key in target:
+            raise Refused(f"«{company}» в стоп-листе компаний из контекста ({name.strip()})")
+    grades = flow.find_answer(text, "Не откликаться на грейды") or ""
+    if flow.is_answered(grades):
+        hit = [w for w in _words(role) if w in set(_words(grades))]
+        if hit:
+            raise Refused(f"в тайтле «{role}» грейд «{hit[0]}», а он в строке «Не откликаться на грейды» контекста")
+
+
 def start(root: Path, company: str, role: str, url: str, verdict: str, channel: str = "site",
           now: datetime | None = None) -> dict:
     now = now or datetime.now()
@@ -102,6 +117,7 @@ def start(root: Path, company: str, role: str, url: str, verdict: str, channel: 
     if verdict not in ("GO", "CAVEATS"):
         raise Refused("нужен вердикт job-fit: GO или CAVEATS (после «да» пользователя). На SKIP не откликаемся")
     how = mode(root, verdict)
+    excluded(root, company, role)
 
     folder = f"{APPLICATIONS}/{today}-{slug(company)}-{slug(role)}"
     existing = gates(root)

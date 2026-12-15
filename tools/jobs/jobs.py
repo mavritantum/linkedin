@@ -68,6 +68,13 @@ def _split(value: Any) -> list[str]:
     return [i.strip(" .") for i in items if i and i.strip(" .") and i.strip(" .") not in ("TBD", "пропущено", "отказ")]
 
 
+def _split_markets(value: Any) -> list[str]:
+    """Like _split, but keeps the pool option "Любая страна, удалённо" whole despite its comma."""
+    if isinstance(value, list) or ANYWHERE not in str(value or ""):
+        return _split(value)
+    return [ANYWHERE] + _split(str(value).replace(ANYWHERE, ""))
+
+
 def load_profile(ws: Path) -> Profile | None:
     """From data/context.json if present, else from data/context.md (the onboarding template's lines)."""
     data = ws / "data"
@@ -75,7 +82,7 @@ def load_profile(ws: Path) -> Profile | None:
     if cj.exists():
         a = json.loads(cj.read_text())
         roles = _split(a.get("target_roles"))
-        return Profile(roles, _split(a.get("markets")), _split(a.get("skills"))) if roles else None
+        return Profile(roles, _split_markets(a.get("markets")), _split(a.get("skills"))) if roles else None
     md = data / "context.md"
     if not md.exists():
         return None
@@ -88,7 +95,7 @@ def load_profile(ws: Path) -> Profile | None:
     roles = _split(line("Целевые роли"))
     if not roles:
         return None
-    return Profile(roles, _split(line("Целевые рынки")), _split(line("Защищаемый стек")))
+    return Profile(roles, _split_markets(line("Целевые рынки")), _split(line("Защищаемый стек")))
 
 
 # ------------------------------------------------------------------- matching
